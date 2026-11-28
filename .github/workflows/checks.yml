@@ -1,0 +1,54 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:   # release.yml dispatches it on release PRs
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]   # on macOS the tests run mcpctx under its bash 3.2
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bats
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq bats
+          else brew install bats-core; fi
+      - name: bats tests
+        run: bats tests
+
+  test:
+    # One name for branch protection to require, whatever the matrix holds.
+    needs: tests
+    if: always() && github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "${{ needs.tests.result }}" = success ]'
+
+  release-pr:
+    # A dispatched run is left out of the PR's checks; a commit status is not. pr-title.yml never
+    # runs on a release PR, and release-please writes a conventional title, so pr-title passes here.
+    needs: tests
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Post test and pr-title on the release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ needs.tests.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$STATE" -f context="test" -f description="bats tests on macOS and Linux" -f target_url="$RUN_URL"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state=success -f context="pr-title" -f description="release-please title"

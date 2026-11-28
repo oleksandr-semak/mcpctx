@@ -1,0 +1,31 @@
+name: release
+
+# What a release does: README.md, Releases.
+#
+# It runs on GITHUB_TOKEN, which needs "Allow GitHub Actions to create and approve pull requests"
+# (Settings → Actions → General). A PR that token opens triggers no workflow, so the last step
+# dispatches checks.yml on the release PR branch; checks.yml posts the result as a commit status.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: rp
+      - name: Run checks.yml on the release PR
+        if: steps.rp.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRS: ${{ steps.rp.outputs.prs }}
+        run: |
+          for branch in $(jq -r '.[].headBranchName' <<<"$PRS"); do
+            gh workflow run checks.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          done

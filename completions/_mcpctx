@@ -1,0 +1,53 @@
+#compdef mcpctx
+# zsh completion for mcpctx: tool names first, then that tool's envs after "<tool>/"
+_mcpctx() {
+  local dir=${MCPCTX_DIR:-$HOME/.claude/mcp}
+  dir=${dir%/}
+  local -a configs tools envs
+  configs=(${dir}/*/*/mcp.json(N:h))
+  configs=(${configs#${dir}/})
+  tools=(${(u)configs%%/*})
+  envs=(${(u)configs#*/})
+
+  local dd=${words[(i)--]}
+  (( dd < CURRENT )) && return   # words after -- belong to the agent
+
+  if [[ ${words[CURRENT-1]} == (-p|--provider) ]]; then
+    local -a providers
+    providers=(${commands[mcpctx]:A:h}/providers/*.sh(N:t:r))
+    compadd -- ${providers}
+    return
+  fi
+
+  if [[ ${words[2]} == init ]]; then
+    if (( CURRENT == 3 )); then
+      compadd -- ${tools}
+    elif (( CURRENT == 4 )); then
+      compadd -- ${envs}
+    fi
+    return
+  fi
+
+  local -a pos   # words before the cursor that are not flags or a flag's value
+  local i
+  for (( i = 2; i < CURRENT; i++ )); do
+    case ${words[i]} in
+      -p|--provider) (( i++ )) ;;
+      -*) ;;
+      *) pos+=(${words[i]}) ;;
+    esac
+  done
+
+  if [[ $PREFIX == -* ]]; then
+    compadd -- -n --dry-run -p --provider -h --help --
+  elif [[ ${pos[1]} == (resume|continue) ]]; then
+    return   # session ids come from: mcpctx resume
+  elif (( ${#pos} )) && (( ${envs[(Ie)${pos[1]}]} )); then
+    compadd -- ${${(M)configs:#*/${pos[1]}}%%/*}   # tools that have this env
+  elif compset -P '*/'; then
+    compadd -- ${${(M)configs:#${IPREFIX%/}/*}#*/}
+  else
+    compadd -S '' -- ${tools/%//}   # "tool/" with no space, so the next TAB lists its envs
+  fi
+}
+_mcpctx "$@"

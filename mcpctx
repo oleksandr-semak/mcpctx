@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+# mcpctx — pick MCP servers by tool/env and start an AI coding agent with them (like kubectx)
+#
+# Layout:  $MCPCTX_DIR/<tool>/<env>/mcp.json   servers; every name ends in -<env>
+#          .env next to an mcp.json            optional KEY=value secrets, loaded only into its stdio servers
+#
+# Works with macOS bash 3.2. Needs: jq 1.6+. Optional: fzf, uuidgen (saved sessions).
+# Agent-specific code lives in providers/<name>.sh next to the real file; install.sh links only this file.
+set -eo pipefail
+
+VERSION="0.1.0"   # x-release-please-version
+MCP_DIR="${MCPCTX_DIR:-$HOME/.claude/mcp}"
+MCP_DIR="${MCP_DIR%/}"
+SAFE_ENVS="${MCPCTX_SAFE_ENVS-dev stage local default}"   # globs; set but empty = every env asks
+SESSIONS="${XDG_STATE_HOME:-$HOME/.local/state}/mcpctx/sessions"
+DEFAULT_PROVIDER=claude
+NAME_RE='^[a-z][a-z0-9_-]*$'   # names init creates
+COMMANDS=" init list ls doctor resume continue help version "   # an env with one of these names can't be started by name
+PART='[^/.][^/]*'                  # a tool or env name that stays inside MCP_DIR
+PART_RE="^$PART\$"
+PAIR_RE="^$PART/$PART\$"
+BAD_CONFIG='not a valid mcp.json: "mcpServers", each server, and its env and headers must be JSON objects'
+
+self=$0
+while [[ -L "$self" ]]; do   # install.sh starts us through a symlink; providers/ sits next to the real file
+  link=$(readlink "$self")
+  if [[ "$link" == /* ]]; then self=$link; else self="$(dirname "$self")/$link"; fi
+done
+ROOT=$(CDPATH= cd -P -- "$(dirname "$self")" >/dev/null && pwd)
+
+die()  { echo "mcpctx: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' not found (brew install $1)"; }
+
+usage() {
+  cat <<EOF
+mcpctx $VERSION — start an AI coding agent with MCP servers picked by tool/env
+
+Run:
+  mcpctx                            pick from a menu (fzf if installed: TAB = several)
+  mcpctx <env> [<tool>...]          every tool in that env, or only the named tools;
+                                    a named tool with no config in that env stops mcpctx
+  mcpctx <tool>/<env> ...           exact configs
+  mcpctx resume [<id>]              reopen a saved session with the same configs
+                                    (no id: pick from this directory's saved sessions)
+  mcpctx continue                   reopen the most recent saved session in this directory
+  mcpctx ... -p, --provider <name>  agent to start (default: $DEFAULT_PROVIDER; have: $(providers))
+  mcpctx ... -n, --dry-run          dry run: show what would start
+  mcpctx ... -- <agent args>        pass args to the agent (e.g. -- --help for its help)
+  mcpctx ... -h, --help             this help
+
+Manage:
+  mcpctx list                       env × tool matrix
+  mcpctx init <tool> <env>          create a config from the template
+  mcpctx doctor                     check configs for mistakes (full list in README)
+
+Config dir:      $MCP_DIR  (override with MCPCTX_DIR)
+Safe envs:       ${SAFE_ENVS:-none}  (override with MCPCTX_SAFE_ENVS)
+                 servers from every other env ask before each call
+Saved sessions:  $SESSIONS
+EOF
+}
+
+# ---------- providers ----------
+# A provider is providers/<name>.sh. It sets and defines:
+#   PROVIDER_BIN            the agent binary
+#   PROVIDER_BIN_VAR        the MCPCTX_* variable that overrides PROVIDER_BIN
+#   PROVIDER_SESSION_FLAGS  agent flags that pick a session or open none, space-wrapped (README: Sessions)
+#   provider_cmd TMP ID MODE
+#                           sets the array cmd to the full agent command. MODE is new (start the agent with
+#                           session ID), resume (reopen session ID) or none (ID is empty; the agent picks).
+#                           Reads cfgs (generated mcp.json files), askcfgs (the ones whose servers must ask),
+#                           asks (their <tool>/<env> names) and extra (args after --).
+#                           Loads only the servers in cfgs, or dies.
+#                           Makes every server in askcfgs ask before each call, or dies.
+#                           Writes any JSON file it needs into TMP; a dry run prints them.
+
+providers() {  # provider names, space-separated
+  local f n=""
+  for f in "$ROOT"/providers/*.sh; do [[ -f "$f" ]] && f=${f##*/} && n+="${f%.sh} "; done
+  echo "${n% }"
+}
+
+load_provider() {  # $1 = name
+  [[ -d "$ROOT/providers" ]] || die "no providers/ next to $self — link mcpctx with install.sh instead of copying it"
+  [[ "$1" =~ $NAME_RE && -f "$ROOT/providers/$1.sh" ]] || die "unknown provider '$1'; have: $(providers)"
+  . "$ROOT/providers/$1.sh"
+}
+
+session_flag() {  # true when extra holds an agent flag that picks a session or opens none
+  local a
+  for a in "${extra[@]}"; do [[ "$PROVIDER_SESSION_FLAGS" != *" ${a%%=*} "* ]] || return 0; done
+  return 1
+}
+
+# ---------- helpers ----------
+
+configs() {  # every <tool>/<env> that has an mcp.json, sorted
+  [[ -d "$MCP_DIR" ]] || return 0
+  find -L "$MCP_DIR" -mindepth 3 -maxdepth 3 -name mcp.json | sed "s|^$MCP_DIR/||; s|/mcp.json\$||" | sort
+}
+
+names() {  # $1 = 1 for tools, 2 for envs; $2 = only the envs of this tool
+  if [[ "$1" == 1 ]]; then configs | cut -d/ -f1; else configs | awk -F/ -v t="${2:-}" 't == "" || $1 == t { print $2 }'; fi | sort -u
+}
+
+is_env() {  # $1 = name; true when some <tool>/$1 config exists
+  [[ -n "$1" && $'\n'"$(names 2)"$'\n' == *$'\n'"$1"$'\n'* ]]
+}
+
+is_safe() {  # $1 = env; true when it matches a glob in SAFE_ENVS
+  local globs=() g
+  read -ra globs <<<"${SAFE_ENVS//$'\n'/ }"   # read, not a bare $SAFE_ENVS, so a glob never expands to file names
+  for g in "${globs[@]}"; do case "$1" in $g) return 0 ;; esac; done
+  return 1
+}
+
+valid_config() {  # $1 = mcp.json
+  jq -e '.mcpServers | type == "object" and all(.[]; type == "object"
+    and ((.env // {}) | type == "object") and ((.headers // {}) | type == "object"))' "$1" >/dev/null 2>&1
+}
+
+wrong_names() {  # $1 = mcp.json, $2 = config; prints server names that do not end in -<env>
+  jq -r --arg s "-${2#*/}" '.mcpServers | keys[] | select(endswith($s) | not)' "$1"
+}
+
+file_mode() {  # octal permission bits, macOS + Linux
+  if [[ "$(uname -s)" == Darwin ]]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi
+}
+
+numbered() {  # menus go to stderr: stdout carries the answer
+  local i=0 x
+  for x in "$@"; do i=$((i + 1)); printf '%3d) %s\n' "$i" "$x" >&2; done
+}
+
+# set -e is off inside $(...) (bash 3.2, and later bash by default), so code that runs inside one checks its own failures.
+
+menu_item() {  # $1 = typed number, rest = menu; prints the item or dies
+  local typed=$1 n=$1; shift
+  [[ "$n" =~ ^[0-9]+$ ]] && n=$((10#$n)) && ((n >= 1 && n <= $#)) || die "not in the list: $typed"
+  echo "${!n}"
+}
+
+pick() {  # prints the configs picked from a menu, one per line
+  if command -v fzf >/dev/null 2>&1; then
+    configs | fzf -m --prompt='mcp> ' --header='TAB select several · ENTER start' || true
+    return
+  fi
+  local all=() nums=() n p
+  while IFS= read -r p; do all+=("$p"); done < <(configs)
+  numbered "${all[@]}"
+  read -erp 'Numbers to start, space-separated (ENTER = quit): ' -a nums || return 0
+  for n in "${nums[@]}"; do
+    menu_item "$n" "${all[@]}" || exit 1
+  done
+}
+
+# ---------- list ----------
+
+cmd_list() {  # envs as rows: a new env adds a line, so the table stays narrow
+  local envs tools e t mark ew=5
+  cell() { printf "%-$((${#1} + 2))s" "$2"; }   # $1 = tool, $2 = text; header and rows share one width
+  tools=$(names 1); envs=$(names 2)
+  [[ -n "$tools" ]] || { echo "No configs in $MCP_DIR — start with: mcpctx init <tool> <env>"; return 0; }
+  for e in $envs; do ((${#e} + 2 <= ew)) || ew=$((${#e} + 2)); done
+  printf "%-${ew}s" ENV; for t in $tools; do cell "$t" "$t"; done; echo
+  for e in $envs; do
+    printf "%-${ew}s" "$e"
+    for t in $tools; do
+      if [[ -f "$MCP_DIR/$t/$e/mcp.json" ]]; then mark='+'; else mark='-'; fi
+      cell "$t" "$mark"
+    done
+    echo
+  done
+}
+
+# ---------- init ----------
+
+cmd_init() {
+  local tool="" env="" id="" server="" dir="" keep_env=""
+  while (($#)); do
+    case "$1" in
+      -*) die "unknown flag: $1 (see mcpctx help)" ;;
+      *) if [[ -z "$tool" ]]; then tool="$1"; elif [[ -z "$env" ]]; then env="$1"; else die "unexpected arg: $1"; fi ;;
+    esac
+    shift
+  done
+  [[ -n "$tool" && -n "$env" ]] || die "usage: mcpctx init <tool> <env>"
+  init_check_names
+  init_check_servers
+  init_write
+  init_report
+}
+
+# The init_* steps read and set cmd_init's locals: a bash function sees its caller's locals.
+
+init_check_names() {  # sets id, server and dir; dies on any name or path that init cannot use
+  local d
+  [[ "$tool" =~ $NAME_RE && "$env" =~ $NAME_RE ]] || die "tool/env must match $NAME_RE"
+  id="$tool/$env" server="$tool-$env" dir="$MCP_DIR/$tool/$env"
+  [[ ! -e "$dir/mcp.json" ]] || die "$dir/mcp.json already exists"
+  [[ "$COMMANDS" != *" $env "* ]] || die "'$env' is a mcpctx command; pick another env name"
+  for d in "$MCP_DIR/$tool" "$dir"; do [[ ! -e "$d" || -d "$d" ]] || die "$d is not a directory"; done
+}
+
+init_check_servers() {
+  local taken p
+  [[ -n "$(configs)" ]] || return 0
+  need jq
+  taken=$(for p in $(configs); do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done)
+  [[ $'\n'"$taken"$'\n' != *$'\n'"$server"$'\n'* ]] || die "server name '$server' is already used by another config"
+}
+
+init_write() {  # sets keep_env
+  [[ ! -e "$dir/.env" ]] || keep_env=1
+  mkdir -p "$dir"
+  chmod 700 "$MCP_DIR" "$MCP_DIR/$tool" "$dir"
+  cat > "$dir/mcp.json" <<EOF
+{
+  "mcpServers": {
+    "$server": {
+      "command": "REPLACE_WITH_SERVER_BINARY",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+EOF
+  [[ -n "$keep_env" ]] || (umask 077; printf '# Secrets for %s — KEY=value, one per line.\n# Loaded only into the stdio servers in mcp.json next to this file.\n' "$id" > "$dir/.env")
+}
+
+init_report() {
+  echo "Created $dir/"
+  echo "  mcp.json  — edit server command/args/env"
+  if [[ -n "$keep_env" ]]; then echo "  .env      — kept the existing file (mcpctx doctor checks its mode)"
+  else echo "  .env      — put secrets here (mode 600)"; fi
+  echo "Then: mcpctx doctor && mcpctx $id -n"
+}
+
+# ---------- doctor ----------
+
+cmd_doctor() {
+  need jq
+  local errs=0 warns=0 p dir f bad secrets s mode asks=""
+  err() { echo "  ✗ $*"; errs=$((errs + 1)); }
+  wrn() { echo "! $*"; warns=$((warns + 1)); }
+
+  load_provider "$DEFAULT_PROVIDER"
+  command -v "$PROVIDER_BIN" >/dev/null 2>&1 || wrn "'$PROVIDER_BIN' not in PATH"
+  [[ -d "$MCP_DIR" ]] || die "$MCP_DIR does not exist — run: mcpctx init <tool> <env>"
+  mode=$(file_mode "$MCP_DIR")
+  [[ "$mode" =~ 00$ ]] || wrn "$MCP_DIR is mode $mode (want 700)"
+
+  for p in $(configs); do
+    dir="$MCP_DIR/$p"; f="$dir/mcp.json"
+    echo "$p"
+    valid_config "$f" || { err "$BAD_CONFIG"; continue; }
+
+    bad=$(wrong_names "$f" "$p")
+    [[ -z "$bad" ]] || err "server name(s) must end in '-${p#*/}': $(echo $bad)"
+
+    grep -q REPLACE_WITH_SERVER_BINARY "$f" && err "template not filled in (command is a placeholder)"
+
+    secrets=$(jq -r '.mcpServers[] | ((.env // {}) + (.headers // {})) | to_entries[]
+      | select((.key | test("TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTH"; "i"))
+               and ((.value | tostring) | test("^\\$\\{") | not))
+      | .key' "$f")
+    [[ -z "$secrets" ]] || err "literal secret(s) in mcp.json: $(echo $secrets) — move to .env (stdio servers) or use \${VAR} (http servers)"
+
+    for s in "$dir"/.[!.]* "$dir"/*; do   # every file next to mcp.json may hold secrets
+      [[ -f "$s" && "$s" != "$f" ]] || continue
+      mode=$(file_mode "$s")
+      [[ "$mode" =~ 00$ ]] || err "$(basename "$s") is mode $mode, run: chmod 600 $s"
+    done
+  done
+
+  echo "all configs"
+  for p in $(configs); do is_safe "${p#*/}" || jq -e '.mcpServers == {}' "$MCP_DIR/$p/mcp.json" >/dev/null 2>&1 || asks+=" $p"; done
+  echo "  asks:${asks:- none}"
+  for p in $(names 2); do [[ "$COMMANDS" != *" $p "* ]] || err "'$p' is a mcpctx command name; 'mcpctx $p' runs the command"; done
+  bad=$(for p in $(configs); do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done | sort | uniq -d)
+  [[ -z "$bad" ]] || err "server name(s) used by more than one config: $(echo $bad)"
+
+  echo
+  echo "doctor: $errs error(s), $warns warning(s)"
+  ((errs == 0))
+}
+
+# ---------- run ----------
+
+build_config() {  # $1 = config, $2 = output file
+  local p="$1" out="$2" dir f bad envs
+  if [[ ! "$p" =~ $PAIR_RE ]]; then
+    ! is_env "$p" || die "'$p' is an env; put it first: mcpctx $p [<tool>...]"
+    [[ ! "$p" =~ $PART_RE ]] || envs=$(names 2 "$p" | tr '\n' ' ') || true   # a failed find still ends in the die below
+    [[ -z "$envs" ]] || die "'$p' is a tool; use $p/<env> — its envs: ${envs% }"
+    die "'$p' is neither an env nor <tool>/<env> — see: mcpctx list"
+  fi
+  dir="$MCP_DIR/$p"; f="$dir/mcp.json"
+  [[ -f "$f" ]] || die "no config for $p ($f) — see: mcpctx list"
+
+  valid_config "$f" || die "$f: $BAD_CONFIG"
+  bad=$(wrong_names "$f" "$p")
+  [[ -z "$bad" ]] || die "$f: server name(s) must end in '-${p#*/}': $(echo $bad)"
+
+  if [[ -f "$dir/.env" ]]; then
+    # Wrap stdio servers so .env is sourced inside the server process only.
+    jq --arg ef "$dir/.env" '.mcpServers |= map_values(
+      if .command then
+        .args = (["-c", "set -a; . \"$1\"; set +a; shift; exec \"$@\"", "mcpctx", $ef, .command] + (.args // []))
+        | .command = "/bin/sh"
+      else . end)' "$f" > "$out"
+  else
+    cp "$f" "$out"
+  fi
+}
+
+cmd_run() {
+  local args=() extra=() selected=() tools=() dry=0 want="" wanted=0 provider e t p out
+  while (($#)); do
+    case "$1" in
+      -n|--dry-run) dry=1 ;;
+      -p|--provider) (($# > 1)) || die "$1 needs a provider name"; shift; want=$1 wanted=1 ;;
+      --provider=*) want=${1#*=} wanted=1 ;;
+      --) shift; extra=("$@"); break ;;
+      -*) die "unknown flag: $1 (see mcpctx help)" ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  if [[ "${args[0]}" == resume || "${args[0]}" == continue ]]; then   # flags came before the command
+    ((dry)) && args+=(-n)
+    ((wanted)) && args+=(-p "$want")
+    cmd_resume "${args[@]}" -- "${extra[@]}"
+    return
+  fi
+  provider=$DEFAULT_PROVIDER; ((wanted)) && provider=$want
+  load_provider "$provider"
+
+  if ((${#args[@]} == 0)); then
+    [[ -t 0 && -t 1 && -n "$(configs)" ]] || { cmd_list; exit 0; }
+    out=$(pick) || exit 1
+    [[ -n "$out" ]] || exit 0
+    while IFS= read -r p; do selected+=("$p"); done <<<"$out"
+  elif [[ "${args[0]}" != */* ]] && is_env "${args[0]}"; then
+    e=${args[0]} tools=("${args[@]:1}")
+    for t in "${tools[@]}"; do [[ "$t" =~ $PART_RE ]] || die "after an env, give tool names, got '$t'"; done
+    if ((${#tools[@]})); then
+      for t in "${tools[@]}"; do
+        if [[ -f "$MCP_DIR/$t/$e/mcp.json" ]]; then selected+=("$t/$e")
+        elif is_env "$t"; then die "'$t' is an env; one env per run — for more, name configs: <tool>/$e <tool>/$t"
+        else die "no config for $t/$e — see: mcpctx list"; fi
+      done
+    else
+      while IFS= read -r p; do
+        [[ "${p#*/}" != "$e" ]] || selected+=("$p")
+      done < <(configs)
+    fi
+  else
+    selected=("${args[@]}")
+  fi
+  local uniq=() seen=" "
+  for p in "${selected[@]}"; do [[ "$seen" == *" $p "* ]] || { seen+="$p "; uniq+=("$p"); }; done
+  ((${#uniq[@]})) || die "nothing to start — see: mcpctx list"
+  selected=("${uniq[@]}")
+
+  if session_flag; then launch "" none
+  else launch "$(new_id)" new; fi
+}
+
+# ---------- sessions ----------
+# $SESSIONS gets a line each time mcpctx starts or resumes a session: id, time, provider, directory, then its
+# configs; tab-separated. The last line of an id is the current one.
+
+new_id() {  # a lowercase UUID; the empty string when none can be made
+  if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-F' 'a-f'
+  elif [[ -r /proc/sys/kernel/random/uuid ]]; then cat /proc/sys/kernel/random/uuid; fi
+}
+
+record() {  # $1 = session id; reads provider and selected. Saving again moves a session to the top.
+  local x line
+  for x in "$PWD" "${selected[@]}"; do
+    [[ "$x" != *[$'\t\n']* ]] || { echo "mcpctx: a tab or newline in '$x'; this session is not saved" >&2; return 0; }
+  done
+  line="$1"$'\t'"$(date '+%Y-%m-%d %H:%M')"$'\t'"$provider"$'\t'"$PWD"
+  for x in "${selected[@]}"; do line+=$'\t'"$x"; done
+  (umask 077; mkdir -p "$(dirname "$SESSIONS")" && echo "$line" >> "$SESSIONS") 2>/dev/null \
+    || echo "mcpctx: cannot write $SESSIONS; this session is not saved" >&2
+}
+
+sessions_here() {  # this directory's saved sessions, most recent first, one line per id
+  [[ -f "$SESSIONS" ]] || return 0
+  D="$PWD" awk -F'\t' '{ a[NR] = $0; id[NR] = $1; dir[NR] = $4 }
+    END { for (i = NR; i > 0; i--) if (dir[i] == ENVIRON["D"] && !seen[id[i]]++) print a[i] }' "$SESSIONS"
+}
+
+pick_session() {  # $1 = this directory's sessions; prints the picked line
+  local rows=() n r
+  if command -v fzf >/dev/null 2>&1; then
+    fzf --delimiter=$'\t' --with-nth=2,5.. --prompt='resume> ' <<<"$1" || true
+    return
+  fi
+  while IFS= read -r r; do rows+=("$r"); done <<<"$1"
+  for r in "${rows[@]}"; do n=$((${n:-0} + 1)); printf '%3d) %s\n' "$n" "$(cut -f2,5- <<<"$r" | tr '\t' ' ')" >&2; done
+  read -erp 'Number to resume (ENTER = quit): ' n || return 0
+  [[ -z "$n" ]] || menu_item "$n" "${rows[@]}"
+}
+
+cmd_resume() {  # $1 = resume or continue
+  local which=$1 id="" want="" dry=0 extra=() selected=() provider line rows dir rest wanted=0
+  shift
+  while (($#)); do
+    case "$1" in
+      -n|--dry-run) dry=1 ;;
+      -p|--provider) (($# > 1)) || die "$1 needs a provider name"; shift; want=$1 wanted=1 ;;
+      --provider=*) want=${1#*=} wanted=1 ;;
+      --) shift; extra=("$@"); break ;;
+      -*) die "unknown flag: $1 (see mcpctx help)" ;;
+      *) [[ "$which" == resume && -z "$id" ]] || die "unexpected arg: $1"; id=$1 ;;
+    esac
+    shift
+  done
+
+  if [[ -n "$id" ]]; then
+    [[ -f "$SESSIONS" ]] && line=$(ID="$id" awk -F'\t' '$1 == ENVIRON["ID"] { l = $0 } END { print l }' "$SESSIONS")
+    [[ -n "$line" ]] || die "no saved session $id"
+  else
+    rows=$(sessions_here)
+    [[ -n "$rows" ]] || die "no saved session in $PWD — start one: mcpctx <env>"
+    if [[ "$which" == continue ]]; then line=${rows%%$'\n'*}
+    elif [[ -t 0 && -t 1 ]]; then
+      line=$(pick_session "$rows") || exit 1
+      [[ -n "$line" ]] || exit 0
+    else
+      cut -f1,2,5- <<<"$rows" | tr '\t' ' '
+      exit 0
+    fi
+  fi
+
+  IFS=$'\t' read -r id _ provider dir rest <<<"$line"
+  IFS=$'\t' read -ra selected <<<"$rest"
+  ((!wanted)) || [[ "$want" == "$provider" ]] || die "session $id was started with provider $provider, not $want"
+  load_provider "$provider"
+  ! session_flag || die "mcpctx $which picks the session; drop the agent's session, help and version flags after --"
+  [[ "$MCP_DIR" == /* ]] || MCP_DIR="$PWD/$MCP_DIR"   # relative paths still point at the same place after the cd
+  [[ "$SESSIONS" == /* ]] || SESSIONS="$PWD/$SESSIONS"
+  [[ "${TMPDIR:-/}" == /* ]] || export TMPDIR="$PWD/$TMPDIR"
+  [[ "$dir" == "$PWD" ]] || cd "$dir" 2>/dev/null || die "session $id ran in $dir, which is gone"
+  launch "$id" resume
+}
+
+# ---------- launch ----------
+
+launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, extra and dry
+  local id=$1 mode=$2 tmp p n out bad cfgs=() asks=() askcfgs=() shown=() cmd=()
+  need jq
+  ((dry)) || command -v "$PROVIDER_BIN" >/dev/null 2>&1 || die "'$PROVIDER_BIN' not found (set $PROVIDER_BIN_VAR)"
+  if [[ "$mode" == new && -z "$id" ]]; then
+    echo "mcpctx: no uuidgen or /proc/sys/kernel/random/uuid; this session is not saved" >&2
+    mode=none
+  fi
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/mcpctx.XXXXXX")
+  trap "rm -rf '$tmp'" EXIT   # expand now: $tmp is local and gone when the trap runs
+  for p in "${selected[@]}"; do
+    out="$tmp/${#cfgs[@]}-${p//\//-}.json"   # index keeps a-b/c and a/b-c apart
+    build_config "$p" "$out"
+    cfgs+=("$out")
+  done
+
+  bad=$(jq -r '.mcpServers | keys[]' "${cfgs[@]}" | sort | uniq -d)
+  [[ -z "$bad" ]] || die "server name(s) in more than one picked config: $(echo $bad)"
+  for ((n = 0; n < ${#selected[@]}; n++)); do
+    if is_safe "${selected[n]#*/}" || jq -e '.mcpServers == {}' "${cfgs[n]}" >/dev/null; then shown+=("${selected[n]}")
+    else shown+=("${selected[n]} (ask)"); asks+=("${selected[n]}"); askcfgs+=("${cfgs[n]}"); fi
+  done
+  provider_cmd "$tmp" "$id" "$mode"
+
+  echo "mcpctx → ${shown[*]}" >&2
+  if ((dry)); then
+    for out in "${cfgs[@]}"; do echo "--- $(basename "$out")"; jq . "$out"; done
+    for out in "$tmp"/*; do   # files the provider wrote
+      [[ " ${cfgs[*]} " != *" $out "* ]] || continue
+      echo "--- $(basename "$out")"; jq . "$out"
+    done
+    echo "--- command"
+    echo "${cmd[@]}"
+    return 0
+  fi
+  [[ "$mode" == none ]] || record "$id"
+  "${cmd[@]}"
+}
+
+# ---------- main ----------
+
+for a in "$@"; do   # help in any position; args after -- belong to claude
+  case "$a" in --) break ;; -h|--help) usage; exit 0 ;; esac
+done
+case "${1:-}" in
+  help) usage; exit 0 ;;
+  -v|--version|version) echo "mcpctx $VERSION"; exit 0 ;;
+esac
+[[ ! -e "$MCP_DIR" || -d "$MCP_DIR" ]] || die "$MCP_DIR is not a directory (set MCPCTX_DIR)"
+case "${1:-}" in
+  -l|--list|list|ls) cmd_list ;;
+  init) shift; cmd_init "$@" ;;
+  doctor) cmd_doctor ;;
+  resume|continue) cmd_resume "$@" ;;
+  *) cmd_run "$@" ;;
+esac
