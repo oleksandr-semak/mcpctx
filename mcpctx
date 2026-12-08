@@ -8,7 +8,7 @@
 # Agent-specific code lives in providers/<name>.sh next to the real file; install.sh links only this file.
 set -eo pipefail
 
-VERSION="0.1.0"   # x-release-please-version
+VERSION="0.2.0"   # x-release-please-version
 MCP_DIR="${MCPCTX_DIR:-$HOME/.claude/mcp}"
 MCP_DIR="${MCP_DIR%/}"
 SAFE_ENVS="${MCPCTX_SAFE_ENVS-dev stage local default}"   # globs; set but empty = every env asks
