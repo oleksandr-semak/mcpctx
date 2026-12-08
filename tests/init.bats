@@ -30,3 +30,9 @@ load helper
   run mcpctx init alpha-prod old
   expect 1 "server name 'alpha-prod-old' is already used"
 }
+
+@test "init sees the server names of a config whose name has a space" {
+  servers "my tool/dev" '{"alpha-dev": {"command": "srv"}}'
+  run mcpctx init alpha dev
+  expect 1 "server name 'alpha-dev' is already used"
+}

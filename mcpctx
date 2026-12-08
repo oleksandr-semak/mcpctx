@@ -44,8 +44,8 @@ Run:
                                     (no id: pick from this directory's saved sessions)
   mcpctx continue                   reopen the most recent saved session in this directory
   mcpctx ... -p, --provider <name>  agent to start (default: $DEFAULT_PROVIDER; have: $(providers))
-  mcpctx ... -k, --keep             also keep the agent's own MCP servers (claude.ai, plugins, user,
-                                    project); mcpctx servers you did not pick stay off
+  mcpctx ... -k, --keep             also load the agent's own MCP servers; mcpctx servers you did not
+                                    pick stay off. On resume or continue it stays on for that session
   mcpctx ... -n, --dry-run          dry run: show what would start
   mcpctx ... -- <agent args>        pass args to the agent (e.g. -- --help for its help)
   mcpctx ... -h, --help             this help
@@ -470,8 +470,10 @@ cmd_resume() {  # $1 = resume or continue
 
 unpicked_servers() {  # $@ = generated configs; prints every server name in $MCP_DIR that is in none of them
   local p
-  configs | while IFS= read -r p; do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done | sort -u \
-    | comm -23 - <(jq -r '.mcpServers | keys[]' "$@" | sort -u)
+  configs | while IFS= read -r p; do
+    valid_config "$MCP_DIR/$p/mcp.json" || die "$MCP_DIR/$p/mcp.json: $BAD_CONFIG; --keep cannot deny its servers"
+    jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json"
+  done | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(jq -r '.mcpServers | keys[]' "$@" | LC_ALL=C sort -u)
 }
 
 launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, extra, keep and dry
@@ -497,7 +499,8 @@ launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, e
     else shown+=("${selected[n]} (ask)"); asks+=("${selected[n]}"); askcfgs+=("${cfgs[n]}"); fi
   done
   if ((keep)); then
-    while IFS= read -r n; do deny+=("$n"); done < <(unpicked_servers "${cfgs[@]}")
+    out=$(unpicked_servers "${cfgs[@]}") || exit 1
+    while IFS= read -r n; do [[ -z "$n" ]] || deny+=("$n"); done <<<"$out"
     shown+=("+ the agent's own servers")
   fi
   provider_cmd "$tmp" "$id" "$mode"

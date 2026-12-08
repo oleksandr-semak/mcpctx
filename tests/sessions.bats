@@ -68,3 +68,14 @@ start() {  # start ARG...: run mcpctx ARG... and set id to the session id claude
   expect 0 'deny: ["alpha-prod"]'
   lacks --strict-mcp-config
 }
+
+@test "-k before or after continue turns --keep on for the session from then on" {
+  start alpha/dev
+  run mcpctx -k continue
+  expect 0 'deny: ["alpha-prod"]'
+  run mcpctx continue
+  expect 0 'deny: ["alpha-prod"]'
+  start alpha/dev
+  run mcpctx continue -k
+  expect 0 'deny: ["alpha-prod"]'
+}

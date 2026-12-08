@@ -12,7 +12,7 @@ ln -sf "$here/mcpctx" "$bin/mcpctx"
 ln -sf "$here/completions/_mcpctx" "$comp/_mcpctx"
 
 mkdir -p "$cfg" && chmod 700 "$cfg"
-[[ -f "$cfg/.gitignore" ]] || printf '*\n!*/\n!mcp.json\n!.gitignore\n' > "$cfg/.gitignore"   # track only mcp.json
+[[ -f "$cfg/.gitignore" ]] || printf '*\n!*/\n!mcp.json\n!.gitignore\n' > "$cfg/.gitignore"   # track only mcp.json and this file
 
 echo "Installed: $bin/mcpctx -> $here/mcpctx"
 echo "Config dir: $cfg"

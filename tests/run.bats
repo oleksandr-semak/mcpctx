@@ -76,3 +76,10 @@ generated() {  # generated FILE SERVER: SERVER's entry in the generated FILE the
   run mcpctx alpha-prod/old -k
   expect 0 'deny: ["alpha-dev","alpha-prod","beta-dev"]'
 }
+
+@test "--keep stops on an unpicked config that is not valid" {
+  printf '{"mcpServers": {' > "$MCPCTX_DIR/beta/dev/mcp.json"
+  run mcpctx alpha/dev -k
+  expect 1 "--keep cannot deny its servers"
+  lacks "args: "
+}
