@@ -47,6 +47,7 @@ setup() {
 @test "your own --settings stops mcpctx when a config asks" {
   run mcpctx alpha/prod -- --settings x
   expect 1 "--settings after -- clashes with the ask rules"
+  expect 1 "or mark the env safe in MCPCTX_SAFE_ENVS"
   run mcpctx alpha/prod -- --settings=x
   expect 1 "--settings after -- clashes with the ask rules"
 }
@@ -56,4 +57,15 @@ setup() {
   servers alpha/prod '{"alpha-prod": {"command": "srv"}}'
   run mcpctx doctor
   expect 0 $'\n  asks: alpha/prod\n'
+}
+
+@test "--keep puts the ask rules and the deny list in one settings file" {
+  run mcpctx alpha/prod -k
+  expect 0 'ask: ["mcp__alpha-prod"]'
+  expect 0 'deny: ["alpha-dev"]'
+  run mcpctx alpha/dev -k -- --settings x
+  expect 1 "--settings after -- clashes with the --keep deny list"
+  run mcpctx alpha/prod -k -- --settings x
+  expect 1 "clashes with the ask rules for alpha/prod and the --keep deny list"
+  lacks MCPCTX_SAFE_ENVS
 }

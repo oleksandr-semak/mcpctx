@@ -20,7 +20,7 @@ mcpctx → service1/prod (ask) service2/prod (ask)
 
 Load dev and prod servers together, and an agent can mix them up: it calls prod while you work on dev. mcpctx removes the mix-up and adds a safety net:
 
-- **Only the picked servers load** ([Layout](#layout)).
+- **Only the picked servers load** ([Layout](#layout)). With `--keep`, the agent's own MCP servers load too, but never an mcpctx server you did not pick.
 - **A call from a server in an env that is not safe never runs without your approval** ([Safety](#safety)).
 - **A `.env` reaches only its own stdio servers**, never your shell ([Layout](#layout)).
 - **Sessions reopen with the same configs** ([Sessions](#sessions)).
@@ -43,9 +43,9 @@ mcpctx prod -n                  # dry run: show what would start
 mcpctx prod                     # start it
 ```
 
-On Linux, install `jq` with your package manager. `install.sh` also writes `~/.claude/mcp/.gitignore` that tracks only `mcp.json` files. The config dir can be a git repo, and `.env` and other files stay out of it.
+On Linux, install `jq` with your package manager. `install.sh` also writes `~/.claude/mcp/.gitignore` that tracks only `mcp.json` files and itself. The config dir can be a git repo, and `.env` and other files stay out of it.
 
-zsh TAB completion: `mcpctx <TAB>` lists tools as `<tool>/`, and `mcpctx <tool>/<TAB>` lists that tool's envs. After an env, TAB lists only tools that have that env. To turn it on, add `fpath=(~/.zsh/completions $fpath)` to `~/.zshrc` before `compinit` (or the oh-my-zsh source line).
+zsh TAB completion: `mcpctx <TAB>` lists the commands, the envs, and the tools as `<tool>/`. `mcpctx <tool>/<TAB>` lists that tool's envs. After an env, TAB lists only tools that have that env. To turn it on, add `fpath=(~/.zsh/completions $fpath)` to `~/.zshrc` before `compinit` (or the oh-my-zsh source line).
 
 ## Usage
 
@@ -55,6 +55,7 @@ A **config** is one `mcp.json` at `<tool>/<env>`. A tool with only one setup use
 mcpctx <env>                    # every <tool>/<env> config in <env>
 mcpctx <env> <tool> ...         # only these tools in <env>
 mcpctx <tool>/<env> ...         # exact configs
+mcpctx -k <env>                 # also load the agent's own MCP servers
 mcpctx                          # pick from a menu (fzf if installed: TAB = several)
 mcpctx continue                 # reopen the most recent saved session here, same configs
 mcpctx resume [<id>]            # reopen a saved session (no id: pick)
@@ -105,7 +106,9 @@ Only `<tool>/<env>/mcp.json` is a config. An `mcp.json` anywhere else is ignored
 - **Server names:** in `<tool>/<env>` every name ends in `-<env>`. mcpctx refuses to start otherwise, because permission rules and approval prompts rely on that name.
 - `.env` is sourced **inside that tool's stdio server processes only** (servers with a `command`). http servers do not read it. Two envs of one tool can use the same variable name without clashing, and secrets never enter your shell.
 
-Sessions load only the picked servers. Servers from the agent's own config are left out ([Providers](#providers) says how).
+Without `--keep`, sessions load only the picked servers. Servers from the agent's own config are left out ([Providers](#providers) says how).
+
+With `-k` / `--keep`, the agent's own MCP servers load too: for claude, the claude.ai connectors, plugin servers, user-scope servers, and the project `.mcp.json`. Every mcpctx server outside the picked configs is denied by name, so envs still never mix. A server outside mcpctx that reaches prod loads as well, and it does not ask: keep env-specific servers in mcpctx.
 
 ## Commands
 
@@ -117,6 +120,7 @@ Sessions load only the picked servers. Servers from the agent's own config are l
 | `mcpctx resume [<id>]` | reopen a saved session with its configs (see Sessions). No id: a menu of this directory's saved sessions, most recent first; without a terminal it prints them |
 | `mcpctx continue` | reopen the most recent saved session in this directory |
 | `mcpctx ... -p <name>` or `--provider <name>` | the agent to start; default `claude`. An unknown name stops mcpctx and lists the known ones |
+| `mcpctx ... -k` or `--keep` | also load the agent's own MCP servers; mcpctx servers you did not pick stay off (see Layout). An unpicked config that cannot be listed, read or parsed stops mcpctx. Saved with the session; on `resume` or `continue` it turns `--keep` on for that session from then on |
 | `mcpctx ... -n` or `--dry-run` | dry run: print the generated configs, any file the provider writes (see Providers), and the agent command |
 | `mcpctx ... -- <agent args>` | pass extra args to the agent, e.g. `-- --help` for its own help |
 | `mcpctx ... -h` or `--help` | mcpctx help, in any position |
@@ -127,8 +131,8 @@ Environment variables: `MCPCTX_DIR` (default `~/.claude/mcp`), `MCPCTX_SAFE_ENVS
 
 An agent that reopens a session on its own drops the configs and ask rules mcpctx passed ([Providers](#providers) says why for each). Reopen saved sessions through mcpctx instead.
 
-- Each run starts the agent with a new session id and saves the session: one tab-separated line in `${XDG_STATE_HOME:-~/.local/state}/mcpctx/sessions` with id, time, provider, directory and configs.
-- `mcpctx resume` and `mcpctx continue` rebuild those configs from today's `mcp.json` files, with today's ask rules, and reopen the session in its directory. They save it again, so it becomes the most recent.
+- Each run starts the agent with a new session id and saves the session: one tab-separated line in `${XDG_STATE_HOME:-~/.local/state}/mcpctx/sessions` with id, time, provider, directory, `--keep` when the run used it, and configs.
+- `mcpctx resume` and `mcpctx continue` rebuild those configs from today's `mcp.json` files, with today's ask rules and `--keep` deny list, and reopen the session in its directory. They save it again, so it becomes the most recent.
 - A config deleted since then stops the resume. So does a gone directory, or a `-p` that differs from the session's provider.
 - Flags after `--` that pick a session or open none (each provider lists its own, see Providers) turn saving off for that run: mcpctx passes no id. After `resume` or `continue`, such a flag stops mcpctx.
 - The session starts unsaved, with a warning, when the sessions file cannot be written, when a directory or config name holds a tab or newline, or when neither `uuidgen` nor `/proc/sys/kernel/random/uuid` exists.
@@ -154,14 +158,15 @@ Starts [Claude Code](https://claude.com/claude-code). Binary: `MCPCTX_CLAUDE` (d
 | mcpctx needs | claude does it with |
 |---|---|
 | The picked configs | each generated `mcp.json` with `--mcp-config`. Claude Code expands `${VAR}` in it. |
-| Only the picked servers | `--strict-mcp-config`: user-scope and project `.mcp.json` servers are left out. |
+| Only the picked servers | `--strict-mcp-config`: claude.ai connectors, plugin, user-scope and project `.mcp.json` servers are left out. |
+| `--keep` | no `--strict-mcp-config`. The `settings.json` lists each unpicked mcpctx server in `deniedMcpServers`. |
 | Ask before each call | a `settings.json` with an `ask` rule `mcp__<server>` for each server that asks, passed with `--settings`. |
 | New session / reopen | `--session-id <id>` / `--resume <id>` |
 | Session flags | `-c`, `-r`, `--session-id`, `--fork-session`, `--help` and others: `PROVIDER_SESSION_FLAGS` in `providers/claude.sh` |
 
 - An `ask` rule beats an `allow` rule from any other settings file. It still asks in `bypassPermissions`. In a mode that cannot ask (`dontAsk`, `-p`) the call is denied.
 - Claude Code does not keep `--mcp-config`, `--strict-mcp-config` or `--settings` with a session. A plain `claude --resume` reopens the conversation with your usual MCP servers and no ask rules.
-- Your own `--settings` after `--` stops mcpctx when a picked config asks. The Claude Code docs do not say whether a second `--settings` merges with the first, so mcpctx passes only one. Put those settings in `~/.claude/settings.json` instead.
+- Your own `--settings` after `--` stops mcpctx when it passes a `settings.json`: a picked config asks, or `--keep` denies servers. The Claude Code docs do not say whether a second `--settings` merges with the first, so mcpctx passes only one. Put those settings in `~/.claude/settings.json` instead. When the clash is with ask rules only, marking the env safe in `MCPCTX_SAFE_ENVS` also works.
 - A claude subcommand after `--` (`update`, `mcp`, `doctor` and others) opens no session but is still saved. Run it as plain `claude <subcommand>`.
 
 ## Development

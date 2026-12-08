@@ -1,5 +1,5 @@
 #compdef mcpctx
-# zsh completion for mcpctx: tool names first, then that tool's envs after "<tool>/"
+# zsh completion for mcpctx: first word = commands, envs and "<tool>/"; then that tool's envs after "<tool>/"
 _mcpctx() {
   local dir=${MCPCTX_DIR:-$HOME/.claude/mcp}
   dir=${dir%/}
@@ -39,14 +39,15 @@ _mcpctx() {
   done
 
   if [[ $PREFIX == -* ]]; then
-    compadd -- -n --dry-run -p --provider -h --help --
-  elif [[ ${pos[1]} == (resume|continue) ]]; then
+    compadd -- -n --dry-run -k --keep -p --provider -h --help --
+  elif [[ ${pos[1]} == (resume|continue|list|ls|doctor|help|version) ]]; then
     return   # session ids come from: mcpctx resume
   elif (( ${#pos} )) && (( ${envs[(Ie)${pos[1]}]} )); then
     compadd -- ${${(M)configs:#*/${pos[1]}}%%/*}   # tools that have this env
   elif compset -P '*/'; then
     compadd -- ${${(M)configs:#${IPREFIX%/}/*}#*/}
   else
+    (( ${#pos} )) || compadd -- init list doctor resume continue ${envs}
     compadd -S '' -- ${tools/%//}   # "tool/" with no space, so the next TAB lists its envs
   fi
 }

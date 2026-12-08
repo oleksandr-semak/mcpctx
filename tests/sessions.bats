@@ -60,3 +60,25 @@ start() {  # start ARG...: run mcpctx ARG... and set id to the session id claude
   expect 0 "cannot write"
   expect 0 "args: "
 }
+
+@test "a --keep session reopens with --keep" {
+  start alpha/dev -k
+  run mcpctx continue
+  expect 0 "--resume $id --mcp-config"
+  expect 0 'deny: ["alpha-prod"]'
+  lacks --strict-mcp-config
+}
+
+@test "-k on continue or resume turns --keep on for the session from then on" {
+  start alpha/dev
+  run mcpctx -k continue
+  expect 0 "--resume $id --mcp-config"
+  expect 0 'deny: ["alpha-prod"]'
+  run mcpctx continue
+  expect 0 "--resume $id --mcp-config"
+  expect 0 'deny: ["alpha-prod"]'
+  start alpha/dev
+  run mcpctx resume "$id" -k
+  expect 0 "--resume $id --mcp-config"
+  expect 0 'deny: ["alpha-prod"]'
+}

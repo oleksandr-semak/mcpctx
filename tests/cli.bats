@@ -15,3 +15,13 @@ load helper
   run /bin/bash bin/mcpctx alpha/dev -n
   expect 0 "mcpctx → alpha/dev"
 }
+
+@test "list and doctor keep a name with a space whole, in a config dir with | in its path" {
+  export MCPCTX_DIR="$BATS_TEST_TMPDIR/a|b"
+  servers "my tool/dev" '{"my tool-dev": {"command": "srv"}}'
+  run mcpctx list
+  expect 0 $'ENV  my tool  \ndev  +        '
+  run mcpctx doctor
+  expect 0 $'\nmy tool/dev\n'
+  expect 0 "doctor: 0 error(s)"
+}

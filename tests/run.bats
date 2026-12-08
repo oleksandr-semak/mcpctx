@@ -63,3 +63,33 @@ generated() {  # generated FILE SERVER: SERVER's entry in the generated FILE the
   run mcpctx beta/dev -n
   expect 1 "must end in '-dev'"
 }
+
+@test "--keep loads the agent's own MCP servers and denies every unpicked mcpctx server" {
+  run mcpctx dev alpha --keep
+  expect 0 'deny: ["alpha-prod","alpha-prod-old","beta-dev"]'
+  expect 0 "mcpctx → alpha/dev + the agent's own MCP servers"
+  lacks --strict-mcp-config
+}
+
+@test "--keep never denies a picked server name, even one an unpicked config also uses" {
+  servers alpha-prod/old '{"alpha-prod-old": {"command": "srv"}}'
+  run mcpctx alpha-prod/old -k
+  expect 0 'deny: ["alpha-dev","alpha-prod","beta-dev"]'
+}
+
+@test "--keep stops on an unpicked config it cannot list, read or parse" {
+  printf '{"mcpServers": {' > "$MCPCTX_DIR/beta/dev/mcp.json"
+  run mcpctx alpha/dev -k
+  expect 1 "not a valid mcp.json"
+  lacks "args: "
+  echo '{"mcpServers": {}}' > "$MCPCTX_DIR/beta/dev/mcp.json"
+  chmod 000 "$MCPCTX_DIR/beta/dev/mcp.json"
+  run mcpctx alpha/dev -k
+  expect 1 "cannot read $MCPCTX_DIR/beta/dev/mcp.json"
+  chmod 600 "$MCPCTX_DIR/beta/dev/mcp.json"
+  chmod 000 "$MCPCTX_DIR/beta"
+  run mcpctx alpha/dev -k
+  chmod 700 "$MCPCTX_DIR/beta"
+  expect 1 "cannot list every config"
+  lacks "args: "
+}
