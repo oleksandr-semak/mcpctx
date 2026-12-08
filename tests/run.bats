@@ -63,3 +63,16 @@ generated() {  # generated FILE SERVER: SERVER's entry in the generated FILE the
   run mcpctx beta/dev -n
   expect 1 "must end in '-dev'"
 }
+
+@test "--keep keeps the agent's own servers and denies every unpicked mcpctx server" {
+  run mcpctx dev alpha --keep
+  expect 0 'deny: ["alpha-prod","alpha-prod-old","beta-dev"]'
+  expect 0 "mcpctx → alpha/dev + the agent's own servers"
+  lacks --strict-mcp-config
+}
+
+@test "--keep never denies a picked server name, even one an unpicked config also uses" {
+  servers alpha-prod/old '{"alpha-prod-old": {"command": "srv"}}'
+  run mcpctx alpha-prod/old -k
+  expect 0 'deny: ["alpha-dev","alpha-prod","beta-dev"]'
+}

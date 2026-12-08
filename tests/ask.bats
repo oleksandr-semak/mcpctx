@@ -57,3 +57,11 @@ setup() {
   run mcpctx doctor
   expect 0 $'\n  asks: alpha/prod\n'
 }
+
+@test "--keep puts the ask rules and the deny list in one settings file" {
+  run mcpctx alpha/prod -k
+  expect 0 'ask: ["mcp__alpha-prod"]'
+  expect 0 'deny: ["alpha-dev"]'
+  run mcpctx alpha/dev -k -- --settings x
+  expect 1 "--settings after -- clashes with the --keep deny list"
+}

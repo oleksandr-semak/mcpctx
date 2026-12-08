@@ -44,6 +44,8 @@ Run:
                                     (no id: pick from this directory's saved sessions)
   mcpctx continue                   reopen the most recent saved session in this directory
   mcpctx ... -p, --provider <name>  agent to start (default: $DEFAULT_PROVIDER; have: $(providers))
+  mcpctx ... -k, --keep             also keep the agent's own MCP servers (claude.ai, plugins, user,
+                                    project); mcpctx servers you did not pick stay off
   mcpctx ... -n, --dry-run          dry run: show what would start
   mcpctx ... -- <agent args>        pass args to the agent (e.g. -- --help for its help)
   mcpctx ... -h, --help             this help
@@ -69,8 +71,10 @@ EOF
 #                           sets the array cmd to the full agent command. MODE is new (start the agent with
 #                           session ID), resume (reopen session ID) or none (ID is empty; the agent picks).
 #                           Reads cfgs (generated mcp.json files), askcfgs (the ones whose servers must ask),
-#                           asks (their <tool>/<env> names) and extra (args after --).
-#                           Loads only the servers in cfgs, or dies.
+#                           asks (their <tool>/<env> names), extra (args after --), keep (1 for --keep) and
+#                           deny (the mcpctx server names outside cfgs, filled only when keep is 1).
+#                           Loads only the servers in cfgs, or dies. With keep, also loads the agent's own
+#                           servers, but none named in deny, or dies.
 #                           Makes every server in askcfgs ask before each call, or dies.
 #                           Writes any JSON file it needs into TMP; a dry run prints them.
 
@@ -95,8 +99,15 @@ session_flag() {  # true when extra holds an agent flag that picks a session or 
 # ---------- helpers ----------
 
 configs() {  # every <tool>/<env> that has an mcp.json, sorted
+  local f
   [[ -d "$MCP_DIR" ]] || return 0
-  find -L "$MCP_DIR" -mindepth 3 -maxdepth 3 -name mcp.json | sed "s|^$MCP_DIR/||; s|/mcp.json\$||" | sort
+  find -L "$MCP_DIR" -mindepth 3 -maxdepth 3 -name mcp.json | while IFS= read -r f; do
+    f=${f#"$MCP_DIR/"}; echo "${f%/mcp.json}"
+  done | sort
+}
+
+oneline() {  # joins stdin lines with spaces, for messages
+  paste -sd' ' -
 }
 
 names() {  # $1 = 1 for tools, 2 for envs; $2 = only the envs of this tool
@@ -157,15 +168,16 @@ pick() {  # prints the configs picked from a menu, one per line
 # ---------- list ----------
 
 cmd_list() {  # envs as rows: a new env adds a line, so the table stays narrow
-  local envs tools e t mark ew=5
+  local envs=() tools=() e t mark ew=5
   cell() { printf "%-$((${#1} + 2))s" "$2"; }   # $1 = tool, $2 = text; header and rows share one width
-  tools=$(names 1); envs=$(names 2)
-  [[ -n "$tools" ]] || { echo "No configs in $MCP_DIR — start with: mcpctx init <tool> <env>"; return 0; }
-  for e in $envs; do ((${#e} + 2 <= ew)) || ew=$((${#e} + 2)); done
-  printf "%-${ew}s" ENV; for t in $tools; do cell "$t" "$t"; done; echo
-  for e in $envs; do
+  while IFS= read -r t; do tools+=("$t"); done < <(names 1)
+  while IFS= read -r e; do envs+=("$e"); done < <(names 2)
+  ((${#tools[@]})) || { echo "No configs in $MCP_DIR — start with: mcpctx init <tool> <env>"; return 0; }
+  for e in "${envs[@]}"; do ((${#e} + 2 <= ew)) || ew=$((${#e} + 2)); done
+  printf "%-${ew}s" ENV; for t in "${tools[@]}"; do cell "$t" "$t"; done; echo
+  for e in "${envs[@]}"; do
     printf "%-${ew}s" "$e"
-    for t in $tools; do
+    for t in "${tools[@]}"; do
       if [[ -f "$MCP_DIR/$t/$e/mcp.json" ]]; then mark='+'; else mark='-'; fi
       cell "$t" "$mark"
     done
@@ -206,7 +218,7 @@ init_check_servers() {
   local taken p
   [[ -n "$(configs)" ]] || return 0
   need jq
-  taken=$(for p in $(configs); do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done)
+  taken=$(configs | while IFS= read -r p; do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done)
   [[ $'\n'"$taken"$'\n' != *$'\n'"$server"$'\n'* ]] || die "server name '$server' is already used by another config"
 }
 
@@ -240,7 +252,7 @@ init_report() {
 
 cmd_doctor() {
   need jq
-  local errs=0 warns=0 p dir f bad secrets s mode asks=""
+  local errs=0 warns=0 p dir f bad secrets s mode asks="" all=()
   err() { echo "  ✗ $*"; errs=$((errs + 1)); }
   wrn() { echo "! $*"; warns=$((warns + 1)); }
 
@@ -249,14 +261,15 @@ cmd_doctor() {
   [[ -d "$MCP_DIR" ]] || die "$MCP_DIR does not exist — run: mcpctx init <tool> <env>"
   mode=$(file_mode "$MCP_DIR")
   [[ "$mode" =~ 00$ ]] || wrn "$MCP_DIR is mode $mode (want 700)"
+  while IFS= read -r p; do all+=("$p"); done < <(configs)
 
-  for p in $(configs); do
+  for p in "${all[@]}"; do
     dir="$MCP_DIR/$p"; f="$dir/mcp.json"
     echo "$p"
     valid_config "$f" || { err "$BAD_CONFIG"; continue; }
 
     bad=$(wrong_names "$f" "$p")
-    [[ -z "$bad" ]] || err "server name(s) must end in '-${p#*/}': $(echo $bad)"
+    [[ -z "$bad" ]] || err "server name(s) must end in '-${p#*/}': $(oneline <<<"$bad")"
 
     grep -q REPLACE_WITH_SERVER_BINARY "$f" && err "template not filled in (command is a placeholder)"
 
@@ -264,7 +277,7 @@ cmd_doctor() {
       | select((.key | test("TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|AUTH"; "i"))
                and ((.value | tostring) | test("^\\$\\{") | not))
       | .key' "$f")
-    [[ -z "$secrets" ]] || err "literal secret(s) in mcp.json: $(echo $secrets) — move to .env (stdio servers) or use \${VAR} (http servers)"
+    [[ -z "$secrets" ]] || err "literal secret(s) in mcp.json: $(oneline <<<"$secrets") — move to .env (stdio servers) or use \${VAR} (http servers)"
 
     for s in "$dir"/.[!.]* "$dir"/*; do   # every file next to mcp.json may hold secrets
       [[ -f "$s" && "$s" != "$f" ]] || continue
@@ -274,11 +287,11 @@ cmd_doctor() {
   done
 
   echo "all configs"
-  for p in $(configs); do is_safe "${p#*/}" || jq -e '.mcpServers == {}' "$MCP_DIR/$p/mcp.json" >/dev/null 2>&1 || asks+=" $p"; done
+  for p in "${all[@]}"; do is_safe "${p#*/}" || jq -e '.mcpServers == {}' "$MCP_DIR/$p/mcp.json" >/dev/null 2>&1 || asks+=" $p"; done
   echo "  asks:${asks:- none}"
-  for p in $(names 2); do [[ "$COMMANDS" != *" $p "* ]] || err "'$p' is a mcpctx command name; 'mcpctx $p' runs the command"; done
-  bad=$(for p in $(configs); do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done | sort | uniq -d)
-  [[ -z "$bad" ]] || err "server name(s) used by more than one config: $(echo $bad)"
+  while IFS= read -r p; do [[ "$COMMANDS" != *" $p "* ]] || err "'$p' is a mcpctx command name; 'mcpctx $p' runs the command"; done < <(names 2)
+  bad=$(for p in "${all[@]}"; do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done | sort | uniq -d)
+  [[ -z "$bad" ]] || err "server name(s) used by more than one config: $(oneline <<<"$bad")"
 
   echo
   echo "doctor: $errs error(s), $warns warning(s)"
@@ -300,7 +313,7 @@ build_config() {  # $1 = config, $2 = output file
 
   valid_config "$f" || die "$f: $BAD_CONFIG"
   bad=$(wrong_names "$f" "$p")
-  [[ -z "$bad" ]] || die "$f: server name(s) must end in '-${p#*/}': $(echo $bad)"
+  [[ -z "$bad" ]] || die "$f: server name(s) must end in '-${p#*/}': $(oneline <<<"$bad")"
 
   if [[ -f "$dir/.env" ]]; then
     # Wrap stdio servers so .env is sourced inside the server process only.
@@ -315,10 +328,11 @@ build_config() {  # $1 = config, $2 = output file
 }
 
 cmd_run() {
-  local args=() extra=() selected=() tools=() dry=0 want="" wanted=0 provider e t p out
+  local args=() extra=() selected=() tools=() dry=0 keep=0 want="" wanted=0 provider e t p out
   while (($#)); do
     case "$1" in
       -n|--dry-run) dry=1 ;;
+      -k|--keep) keep=1 ;;
       -p|--provider) (($# > 1)) || die "$1 needs a provider name"; shift; want=$1 wanted=1 ;;
       --provider=*) want=${1#*=} wanted=1 ;;
       --) shift; extra=("$@"); break ;;
@@ -329,6 +343,7 @@ cmd_run() {
   done
   if [[ "${args[0]}" == resume || "${args[0]}" == continue ]]; then   # flags came before the command
     ((dry)) && args+=(-n)
+    ((keep)) && args+=(-k)
     ((wanted)) && args+=(-p "$want")
     cmd_resume "${args[@]}" -- "${extra[@]}"
     return
@@ -368,20 +383,21 @@ cmd_run() {
 }
 
 # ---------- sessions ----------
-# $SESSIONS gets a line each time mcpctx starts or resumes a session: id, time, provider, directory, then its
-# configs; tab-separated. The last line of an id is the current one.
+# $SESSIONS gets a line each time mcpctx starts or resumes a session: id, time, provider, directory, --keep when
+# the run kept the agent's own servers, then its configs; tab-separated. The last line of an id is the current one.
 
 new_id() {  # a lowercase UUID; the empty string when none can be made
   if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-F' 'a-f'
   elif [[ -r /proc/sys/kernel/random/uuid ]]; then cat /proc/sys/kernel/random/uuid; fi
 }
 
-record() {  # $1 = session id; reads provider and selected. Saving again moves a session to the top.
+record() {  # $1 = session id; reads provider, keep and selected. Saving again moves a session to the top.
   local x line
   for x in "$PWD" "${selected[@]}"; do
     [[ "$x" != *[$'\t\n']* ]] || { echo "mcpctx: a tab or newline in '$x'; this session is not saved" >&2; return 0; }
   done
   line="$1"$'\t'"$(date '+%Y-%m-%d %H:%M')"$'\t'"$provider"$'\t'"$PWD"
+  ((!keep)) || line+=$'\t'--keep   # a config always holds a /, so --keep never reads as one
   for x in "${selected[@]}"; do line+=$'\t'"$x"; done
   (umask 077; mkdir -p "$(dirname "$SESSIONS")" && echo "$line" >> "$SESSIONS") 2>/dev/null \
     || echo "mcpctx: cannot write $SESSIONS; this session is not saved" >&2
@@ -406,11 +422,12 @@ pick_session() {  # $1 = this directory's sessions; prints the picked line
 }
 
 cmd_resume() {  # $1 = resume or continue
-  local which=$1 id="" want="" dry=0 extra=() selected=() provider line rows dir rest wanted=0
+  local which=$1 id="" want="" dry=0 keep=0 extra=() selected=() provider line rows dir rest wanted=0
   shift
   while (($#)); do
     case "$1" in
       -n|--dry-run) dry=1 ;;
+      -k|--keep) keep=1 ;;
       -p|--provider) (($# > 1)) || die "$1 needs a provider name"; shift; want=$1 wanted=1 ;;
       --provider=*) want=${1#*=} wanted=1 ;;
       --) shift; extra=("$@"); break ;;
@@ -438,6 +455,7 @@ cmd_resume() {  # $1 = resume or continue
 
   IFS=$'\t' read -r id _ provider dir rest <<<"$line"
   IFS=$'\t' read -ra selected <<<"$rest"
+  if [[ "${selected[0]}" == --keep ]]; then keep=1 selected=("${selected[@]:1}"); fi
   ((!wanted)) || [[ "$want" == "$provider" ]] || die "session $id was started with provider $provider, not $want"
   load_provider "$provider"
   ! session_flag || die "mcpctx $which picks the session; drop the agent's session, help and version flags after --"
@@ -450,8 +468,14 @@ cmd_resume() {  # $1 = resume or continue
 
 # ---------- launch ----------
 
-launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, extra and dry
-  local id=$1 mode=$2 tmp p n out bad cfgs=() asks=() askcfgs=() shown=() cmd=()
+unpicked_servers() {  # $@ = generated configs; prints every server name in $MCP_DIR that is in none of them
+  local p
+  configs | while IFS= read -r p; do jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json" 2>/dev/null; done | sort -u \
+    | comm -23 - <(jq -r '.mcpServers | keys[]' "$@" | sort -u)
+}
+
+launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, extra, keep and dry
+  local id=$1 mode=$2 tmp p n out bad cfgs=() asks=() askcfgs=() shown=() deny=() cmd=()
   need jq
   ((dry)) || command -v "$PROVIDER_BIN" >/dev/null 2>&1 || die "'$PROVIDER_BIN' not found (set $PROVIDER_BIN_VAR)"
   if [[ "$mode" == new && -z "$id" ]]; then
@@ -467,11 +491,15 @@ launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, e
   done
 
   bad=$(jq -r '.mcpServers | keys[]' "${cfgs[@]}" | sort | uniq -d)
-  [[ -z "$bad" ]] || die "server name(s) in more than one picked config: $(echo $bad)"
+  [[ -z "$bad" ]] || die "server name(s) in more than one picked config: $(oneline <<<"$bad")"
   for ((n = 0; n < ${#selected[@]}; n++)); do
     if is_safe "${selected[n]#*/}" || jq -e '.mcpServers == {}' "${cfgs[n]}" >/dev/null; then shown+=("${selected[n]}")
     else shown+=("${selected[n]} (ask)"); asks+=("${selected[n]}"); askcfgs+=("${cfgs[n]}"); fi
   done
+  if ((keep)); then
+    while IFS= read -r n; do deny+=("$n"); done < <(unpicked_servers "${cfgs[@]}")
+    shown+=("+ the agent's own servers")
+  fi
   provider_cmd "$tmp" "$id" "$mode"
 
   echo "mcpctx → ${shown[*]}" >&2

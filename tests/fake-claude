@@ -1,7 +1,10 @@
 #!/bin/bash
-# Stands in for claude: prints its args, the ask rules it got through --settings, its directory,
+# Stands in for claude: prints its args, the ask rules and deny list it got through --settings, its directory,
 # and SECRET, which tests put only in a .env: claude must never see it.
 echo "args: $*"
-while (($#)); do [[ "$1" != --settings ]] || echo "ask: $(jq -c .permissions.ask "$2")"; shift; done
+while (($#)); do
+  [[ "$1" != --settings ]] || { echo "ask: $(jq -c .permissions.ask "$2")"; echo "deny: $(jq -c '[.deniedMcpServers[]?.serverName]' "$2")"; }
+  shift
+done
 echo "pwd: $PWD"
 echo "SECRET: ${SECRET-}"
