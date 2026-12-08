@@ -108,7 +108,7 @@ Only `<tool>/<env>/mcp.json` is a config. An `mcp.json` anywhere else is ignored
 
 Without `--keep`, sessions load only the picked servers. Servers from the agent's own config are left out ([Providers](#providers) says how).
 
-With `-k` / `--keep`, the agent's own servers load too: for claude, the claude.ai connectors, plugin servers, user-scope servers, and the project `.mcp.json`. Every mcpctx server outside the picked configs is denied by name, so envs still never mix. A server outside mcpctx that reaches prod loads as well, and it does not ask: keep env-specific servers in mcpctx.
+With `-k` / `--keep`, the agent's own MCP servers load too: for claude, the claude.ai connectors, plugin servers, user-scope servers, and the project `.mcp.json`. Every mcpctx server outside the picked configs is denied by name, so envs still never mix. A server outside mcpctx that reaches prod loads as well, and it does not ask: keep env-specific servers in mcpctx.
 
 ## Commands
 
@@ -120,7 +120,7 @@ With `-k` / `--keep`, the agent's own servers load too: for claude, the claude.a
 | `mcpctx resume [<id>]` | reopen a saved session with its configs (see Sessions). No id: a menu of this directory's saved sessions, most recent first; without a terminal it prints them |
 | `mcpctx continue` | reopen the most recent saved session in this directory |
 | `mcpctx ... -p <name>` or `--provider <name>` | the agent to start; default `claude`. An unknown name stops mcpctx and lists the known ones |
-| `mcpctx ... -k` or `--keep` | also load the agent's own MCP servers; mcpctx servers you did not pick stay off (see Layout). An unpicked `mcp.json` that is not valid stops mcpctx. Saved with the session; on `resume` or `continue` it turns `--keep` on for that session from then on |
+| `mcpctx ... -k` or `--keep` | also load the agent's own MCP servers; mcpctx servers you did not pick stay off (see Layout). An unpicked config that cannot be listed, read or parsed stops mcpctx. Saved with the session; on `resume` or `continue` it turns `--keep` on for that session from then on |
 | `mcpctx ... -n` or `--dry-run` | dry run: print the generated configs, any file the provider writes (see Providers), and the agent command |
 | `mcpctx ... -- <agent args>` | pass extra args to the agent, e.g. `-- --help` for its own help |
 | `mcpctx ... -h` or `--help` | mcpctx help, in any position |
@@ -166,7 +166,7 @@ Starts [Claude Code](https://claude.com/claude-code). Binary: `MCPCTX_CLAUDE` (d
 
 - An `ask` rule beats an `allow` rule from any other settings file. It still asks in `bypassPermissions`. In a mode that cannot ask (`dontAsk`, `-p`) the call is denied.
 - Claude Code does not keep `--mcp-config`, `--strict-mcp-config` or `--settings` with a session. A plain `claude --resume` reopens the conversation with your usual MCP servers and no ask rules.
-- Your own `--settings` after `--` stops mcpctx when it passes a `settings.json`: a picked config asks, or `--keep` denies servers. The Claude Code docs do not say whether a second `--settings` merges with the first, so mcpctx passes only one. Put those settings in `~/.claude/settings.json` instead.
+- Your own `--settings` after `--` stops mcpctx when it passes a `settings.json`: a picked config asks, or `--keep` denies servers. The Claude Code docs do not say whether a second `--settings` merges with the first, so mcpctx passes only one. Put those settings in `~/.claude/settings.json` instead. When the clash is with ask rules only, marking the env safe in `MCPCTX_SAFE_ENVS` also works.
 - A claude subcommand after `--` (`update`, `mcp`, `doctor` and others) opens no session but is still saved. Run it as plain `claude <subcommand>`.
 
 ## Development

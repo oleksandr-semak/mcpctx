@@ -69,13 +69,16 @@ start() {  # start ARG...: run mcpctx ARG... and set id to the session id claude
   lacks --strict-mcp-config
 }
 
-@test "-k before or after continue turns --keep on for the session from then on" {
+@test "-k on continue or resume turns --keep on for the session from then on" {
   start alpha/dev
   run mcpctx -k continue
+  expect 0 "--resume $id --mcp-config"
   expect 0 'deny: ["alpha-prod"]'
   run mcpctx continue
+  expect 0 "--resume $id --mcp-config"
   expect 0 'deny: ["alpha-prod"]'
   start alpha/dev
-  run mcpctx continue -k
+  run mcpctx resume "$id" -k
+  expect 0 "--resume $id --mcp-config"
   expect 0 'deny: ["alpha-prod"]'
 }

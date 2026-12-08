@@ -18,7 +18,7 @@ provider_cmd() {
     strict=()
     if ((${#deny[@]})); then
       denied=$(printf '%s\n' "${deny[@]}" | jq -cRn '[inputs | {serverName: .}]')
-      why+="${why:+ and }the --keep deny list"
+      why+="${why:+ and }the --keep deny list" hint=""   # MCPCTX_SAFE_ENVS cannot remove the deny list
     fi
   fi
   if [[ -n "$why" ]]; then

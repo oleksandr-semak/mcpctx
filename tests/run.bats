@@ -64,10 +64,10 @@ generated() {  # generated FILE SERVER: SERVER's entry in the generated FILE the
   expect 1 "must end in '-dev'"
 }
 
-@test "--keep keeps the agent's own servers and denies every unpicked mcpctx server" {
+@test "--keep loads the agent's own MCP servers and denies every unpicked mcpctx server" {
   run mcpctx dev alpha --keep
   expect 0 'deny: ["alpha-prod","alpha-prod-old","beta-dev"]'
-  expect 0 "mcpctx → alpha/dev + the agent's own servers"
+  expect 0 "mcpctx → alpha/dev + the agent's own MCP servers"
   lacks --strict-mcp-config
 }
 
@@ -77,9 +77,19 @@ generated() {  # generated FILE SERVER: SERVER's entry in the generated FILE the
   expect 0 'deny: ["alpha-dev","alpha-prod","beta-dev"]'
 }
 
-@test "--keep stops on an unpicked config that is not valid" {
+@test "--keep stops on an unpicked config it cannot list, read or parse" {
   printf '{"mcpServers": {' > "$MCPCTX_DIR/beta/dev/mcp.json"
   run mcpctx alpha/dev -k
-  expect 1 "--keep cannot deny its servers"
+  expect 1 "not a valid mcp.json"
+  lacks "args: "
+  echo '{"mcpServers": {}}' > "$MCPCTX_DIR/beta/dev/mcp.json"
+  chmod 000 "$MCPCTX_DIR/beta/dev/mcp.json"
+  run mcpctx alpha/dev -k
+  expect 1 "cannot read $MCPCTX_DIR/beta/dev/mcp.json"
+  chmod 600 "$MCPCTX_DIR/beta/dev/mcp.json"
+  chmod 000 "$MCPCTX_DIR/beta"
+  run mcpctx alpha/dev -k
+  chmod 700 "$MCPCTX_DIR/beta"
+  expect 1 "cannot list every config"
   lacks "args: "
 }

@@ -45,7 +45,8 @@ Run:
   mcpctx continue                   reopen the most recent saved session in this directory
   mcpctx ... -p, --provider <name>  agent to start (default: $DEFAULT_PROVIDER; have: $(providers))
   mcpctx ... -k, --keep             also load the agent's own MCP servers; mcpctx servers you did not
-                                    pick stay off. On resume or continue it stays on for that session
+                                    pick stay off. On resume or continue it turns --keep on for that session
+                                    from then on
   mcpctx ... -n, --dry-run          dry run: show what would start
   mcpctx ... -- <agent args>        pass args to the agent (e.g. -- --help for its help)
   mcpctx ... -h, --help             this help
@@ -384,7 +385,7 @@ cmd_run() {
 
 # ---------- sessions ----------
 # $SESSIONS gets a line each time mcpctx starts or resumes a session: id, time, provider, directory, --keep when
-# the run kept the agent's own servers, then its configs; tab-separated. The last line of an id is the current one.
+# the run loaded the agent's own MCP servers, then its configs; tab-separated. The last line of an id is the current one.
 
 new_id() {  # a lowercase UUID; the empty string when none can be made
   if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-F' 'a-f'
@@ -468,12 +469,17 @@ cmd_resume() {  # $1 = resume or continue
 
 # ---------- launch ----------
 
-unpicked_servers() {  # $@ = generated configs; prints every server name in $MCP_DIR that is in none of them
-  local p
-  configs | while IFS= read -r p; do
-    valid_config "$MCP_DIR/$p/mcp.json" || die "$MCP_DIR/$p/mcp.json: $BAD_CONFIG; --keep cannot deny its servers"
-    jq -r '.mcpServers | keys[]' "$MCP_DIR/$p/mcp.json"
-  done | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(jq -r '.mcpServers | keys[]' "$@" | LC_ALL=C sort -u)
+unpicked_servers() {  # $@ = generated configs; prints every server name in $MCP_DIR that is in none of them.
+  # Dies when a config cannot be listed, read or parsed: its servers would miss the --keep deny list.
+  local all p f
+  all=$(configs) || die "cannot list every config under $MCP_DIR; --keep needs them all for its deny list"
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    f="$MCP_DIR/$p/mcp.json"
+    [[ -r "$f" ]] || die "cannot read $f; --keep cannot deny its servers"
+    valid_config "$f" || die "$f: $BAD_CONFIG; --keep cannot deny its servers"
+    jq -r '.mcpServers | keys[]' "$f"
+  done <<<"$all" | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(jq -r '.mcpServers | keys[]' "$@" | LC_ALL=C sort -u)
 }
 
 launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, extra, keep and dry
@@ -501,7 +507,7 @@ launch() {  # $1 = session id, $2 = new|resume|none; reads provider, selected, e
   if ((keep)); then
     out=$(unpicked_servers "${cfgs[@]}") || exit 1
     while IFS= read -r n; do [[ -z "$n" ]] || deny+=("$n"); done <<<"$out"
-    shown+=("+ the agent's own servers")
+    shown+=("+ the agent's own MCP servers")
   fi
   provider_cmd "$tmp" "$id" "$mode"
 
